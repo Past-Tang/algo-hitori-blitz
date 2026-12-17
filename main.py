@@ -5,9 +5,11 @@ _POW1 = [0] + [1 << i for i in range(160)]
 _GEOM = {}
 
 
-def _get_geom(R, C):
+def _get_geom(R, C, _pow1=_POW1):
     S = C + 1
     L = R * S
+    if L >= len(_pow1):
+        _pow1.extend(1 << i for i in range(len(_pow1) - 1, L + 1))
     row_full = ((1 << C) - 1) << 1
     row_masks = [row_full << s for s in range(0, L, S)]
     all_mask = 0
@@ -19,8 +21,12 @@ def _get_geom(R, C):
     col_masks = [col0 << c for c in range(C)]
     border_mask = row_masks[0] | row_masks[-1] | col_masks[0] | col_masks[-1]
     cm0 = [0] + col_masks
-    rc_of = [0] + [rm | cm for rm in row_masks for cm in cm0]
-    g = (all_mask, border_mask, row_masks, col_masks, rc_of)
+    rc_excl = [0] + [
+        (rm | cm) ^ _pow1[r_off + c_off + 1]
+        for r_off, rm in zip(range(0, L, S), row_masks)
+        for c_off, cm in enumerate(cm0)
+    ]
+    g = (all_mask, border_mask, rc_excl)
     _GEOM[(R, C)] = g
     return g
 
@@ -67,42 +73,20 @@ def solve_board(
     g = _geom.get((R, C))
     if g is None:
         g = _get_geom(R, C)
-    all_mask, border_mask, row_masks, col_masks, rc_of = g
-    if L >= len(_pow1):
-        _pow1.extend(1 << i for i in range(len(_pow1) - 1, L + 1))
+    all_mask, border_mask, rc_excl = g
 
     Sp1 = S + 1
     Sm1 = S - 1
     tr = raw.translate
-    dms = [_int(tr(t), 2) for t in _trans]
-    dm = [0] * 49 + dms
-    sh_q = 0
-    wh_q = 0
-    for m in dms:
-        if m & (m - 1):
-            wh_q |= ((m << 1) & (m >> 1)) | ((m << S) & (m >> S))
-            hp = m & (m >> 1)
-            while hp:
-                idx = hp.bit_length()
-                lsb = _pow1[idx]
-                hp ^= lsb
-                sh_q |= (m & row_masks[(idx - 1) // S]) ^ (lsb | (lsb << 1))
-            vp = m & (m >> S)
-            while vp:
-                idx = vp.bit_length()
-                lsb = _pow1[idx]
-                vp ^= lsb
-                sh_q |= (m & col_masks[((idx - 1) % S) - 1]) ^ (lsb | (lsb << S))
-    wh_q &= all_mask
-
-    if sh_q & wh_q:
-        return bytearray(raw)
-
+    dm = [0] * 49 + [_int(tr(t), 2) for t in _trans]
     raw_rev = b"\x00" + raw[::-1]
+
     sh = 0
     avail = all_mask
     wh = 0
-    unk = all_mask ^ wh_q
+    unk = all_mask
+    sh_q = 0
+    wh_q = 0
     stack = []
 
     while True:
@@ -129,9 +113,8 @@ def solve_board(
                     wh |= wh_q
                     while wh_q:
                         idx = wh_q.bit_length()
-                        b = _pow1[idx]
-                        wh_q ^= b
-                        sh_q |= (dm[raw_rev[idx]] & rc_of[idx]) ^ b
+                        wh_q ^= _pow1[idx]
+                        sh_q |= dm[raw_rev[idx]] & rc_excl[idx]
                     sh_q &= avail
                     if sh_q & wh:
                         ok = False
@@ -142,107 +125,66 @@ def solve_board(
                 break
             prev_sh = sh
 
-            # Theorem 6 & 8: Planar-dual Euler-Forest connectivity + seen2 cut vertices
+            # Planar-dual Euler-Forest connectivity + bit-parallel seen2 cut vertices
             e1 = sh & (sh >> Sp1)
             e2 = sh & (sh >> Sm1)
             cB = sh & border_mask
-            if not (e1 or e2):
-                if cB and unk:
-                    d1 = cB << Sp1
-                    d2 = cB << Sm1
-                    d3 = cB >> Sm1
-                    d4 = cB >> Sp1
-                    s1 = border_mask
-                    s2 = s1 & d1
-                    s1 |= d1
-                    s2 |= s1 & d2
-                    s1 |= d2
-                    s2 |= s1 & d3
-                    s1 |= d3
-                    s2 |= s1 & d4
-                    nw = s2 & unk
-                    if nw:
-                        wh_q = nw
-                        unk ^= nw
-                        continue
-                break
-
-            diag_deg = e1 | (e1 << Sp1) | e2 | (e2 << Sm1)
-            edges = cB.bit_count() + e1.bit_count() + e2.bit_count()
-            front = cB & diag_deg
-            rem_d = diag_deg ^ front
-            if front and rem_d:
-                while True:
-                    nxt = (
-                        (front << Sp1)
-                        | (front << Sm1)
-                        | (front >> Sm1)
-                        | (front >> Sp1)
-                    ) & rem_d
-                    if not nxt:
-                        break
-                    cB |= nxt
-                    rem_d ^= nxt
-                    if not rem_d:
-                        break
-                    front = nxt
-
-            if not rem_d:
-                if edges != cB.bit_count():
-                    ok = False
-                    break
-                if unk and cB:
-                    d1 = cB << Sp1
-                    d2 = cB << Sm1
-                    d3 = cB >> Sm1
-                    d4 = cB >> Sp1
-                    s1 = border_mask
-                    s2 = s1 & d1
-                    s1 |= d1
-                    s2 |= s1 & d2
-                    s1 |= d2
-                    s2 |= s1 & d3
-                    s1 |= d3
-                    s2 |= s1 & d4
-                    nw = s2 & unk
-                    if nw:
-                        wh_q = nw
-                        unk ^= nw
-                        continue
-                break
-
-            active_w = cB | rem_d
-            k = 1
             big_int = None
-            r_scan = rem_d
-            while r_scan:
-                k += 1
-                ck = _pow1[r_scan.bit_length()]
-                r_scan ^= ck
-                front = ck
-                while r_scan:
-                    nxt = (
-                        (front << Sp1)
-                        | (front << Sm1)
-                        | (front >> Sm1)
-                        | (front >> Sp1)
-                    ) & r_scan
-                    if not nxt:
+            if e1 or e2:
+                diag_deg = e1 | (e1 << Sp1) | e2 | (e2 << Sm1)
+                edges = cB.bit_count() + e1.bit_count() + e2.bit_count()
+                front = cB & diag_deg
+                rem_d = diag_deg ^ front
+                if front and rem_d:
+                    while True:
+                        nxt = (
+                            (front << Sp1)
+                            | (front << Sm1)
+                            | (front >> Sm1)
+                            | (front >> Sp1)
+                        ) & rem_d
+                        if not nxt:
+                            break
+                        cB |= nxt
+                        rem_d ^= nxt
+                        if not rem_d:
+                            break
+                        front = nxt
+                if not rem_d:
+                    if edges != cB.bit_count():
+                        ok = False
                         break
-                    ck |= nxt
-                    r_scan ^= nxt
-                    front = nxt
-                if unk:
-                    t2 = ck & (ck - 1)
-                    if t2 & (t2 - 1):
-                        if big_int is None:
-                            big_int = [ck]
-                        else:
-                            big_int.append(ck)
-
-            if edges != active_w.bit_count() + 1 - k:
-                ok = False
-                break
+                else:
+                    active_w = cB | rem_d
+                    k = 1
+                    r_scan = rem_d
+                    while r_scan:
+                        k += 1
+                        ck = _pow1[r_scan.bit_length()]
+                        r_scan ^= ck
+                        front = ck
+                        while r_scan:
+                            nxt = (
+                                (front << Sp1)
+                                | (front << Sm1)
+                                | (front >> Sm1)
+                                | (front >> Sp1)
+                            ) & r_scan
+                            if not nxt:
+                                break
+                            ck |= nxt
+                            r_scan ^= nxt
+                            front = nxt
+                        if unk:
+                            t2 = ck & (ck - 1)
+                            if t2 & (t2 - 1):
+                                if big_int is None:
+                                    big_int = [ck]
+                                else:
+                                    big_int.append(ck)
+                    if edges != active_w.bit_count() + 1 - k:
+                        ok = False
+                        break
 
             if unk:
                 cut = 0
@@ -294,7 +236,7 @@ def solve_board(
             idx = t.bit_length()
             b = _pow1[idx]
             t ^= b
-            rivals = ((dm[raw_rev[idx]] & rc_of[idx]) ^ b) & avail
+            rivals = dm[raw_rev[idx]] & rc_excl[idx] & avail
             if not rivals:
                 wh |= b
                 unk ^= b
