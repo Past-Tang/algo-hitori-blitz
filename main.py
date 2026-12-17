@@ -1,15 +1,66 @@
 import os
 
+_TRANS = tuple(
+    bytes(49 if i == 48 + d else 48 for i in range(256)) for d in range(1, 10)
+)
+_GEOM = {}
+
+
+def _get_geom(R, C):
+    S = C + 1
+    L = R * S
+    row_full = ((1 << C) - 1) << 1
+    row_masks = tuple(row_full << (r * S) for r in range(R))
+    all_mask = 0
+    for rm in row_masks:
+        all_mask |= rm
+    col0 = 0
+    for r in range(R):
+        col0 |= 1 << (r * S + 1)
+    col_masks = tuple(col0 << c for c in range(C))
+    border_mask = row_masks[0] | row_masks[R - 1] | col_masks[0] | col_masks[C - 1]
+
+    nbr = [0] * (L + 1)
+    diag = [0] * (L + 1)
+    row_of = [0] * (L + 1)
+    col_of = [0] * (L + 1)
+    rc_of = [0] * (L + 1)
+    Sp1 = S + 1
+    Sm1 = S - 1
+
+    for r in range(R):
+        rm = row_masks[R - 1 - r]
+        base = r * S
+        for c in range(C):
+            bit_i = L - 1 - (base + c)
+            idx = bit_i + 1
+            b = 1 << bit_i
+            cm = col_masks[C - 1 - c]
+            nbr[idx] = ((b << 1) | (b >> 1) | (b << S) | (b >> S)) & all_mask
+            diag[idx] = ((b << Sp1) | (b << Sm1) | (b >> Sm1) | (b >> Sp1)) & all_mask
+            row_of[idx] = rm
+            col_of[idx] = cm
+            rc_of[idx] = rm | cm
+
+    g = (
+        all_mask,
+        border_mask,
+        tuple(nbr),
+        tuple(diag),
+        tuple(row_of),
+        tuple(col_of),
+        tuple(rc_of),
+    )
+    _GEOM[(R, C)] = g
+    return g
+
 
 def _solve_1d(R, C, buf, S):
-    # Exact solver for degenerate 1xC or Rx1 boards (R < 2 or C < 2)
     N = R * C
-    step = 1 if R == 1 else S
-    digits = [buf[i * step] for i in range(N)]
     if N == 1:
         return
-    # Any interior cell (0 < i < N - 1) cannot be shaded (splits the 1D strip).
-    # Only endpoints 0 and N-1 may be shaded (and not both if N == 2).
+    step = 1 if R == 1 else S
+    digits = [buf[i * step] for i in range(N)]
     for s0 in (0, 1):
         for s1 in (0, 1):
             if N == 2 and s0 and s1:
@@ -32,222 +83,167 @@ def _solve_1d(R, C, buf, S):
                 return
 
 
-def solve_board(R, C, data, p0):
+def solve_board(R, C, data, p0, _int=int, _trans=_TRANS, _geom=_GEOM):
     S = C + 1
-    buf = bytearray(data[p0 : p0 + R * S])
+    L = R * S
+    raw = data[p0 : p0 + L]
+    buf = bytearray(raw)
     if R < 2 or C < 2:
         _solve_1d(R, C, buf, S)
         return buf
 
-    N_bits = R * S
-    row_full = (1 << C) - 1
-    row_masks = [row_full << (r * S) for r in range(R)]
-    all_mask = 0
-    for rm in row_masks:
-        all_mask |= rm
+    g = _geom.get((R, C))
+    if g is None:
+        g = _get_geom(R, C)
+    all_mask, border_mask, nbr, diag, row_of, col_of, rc_of = g
 
-    col0 = 0
-    for r in range(R):
-        col0 |= 1 << (r * S)
-    col_masks = [col0 << c for c in range(C)]
-    border_mask = row_masks[0] | row_masks[R - 1] | col_masks[0] | col_masks[C - 1]
+    tr = raw.translate
+    dm = [0] * 58
+    sh_q = 0
+    wh_q = 0
+    code = 49
+    for t in _trans:
+        m = _int(tr(t), 2)
+        dm[code] = m
+        code += 1
+        if m & (m - 1):
+            wh_q |= (((m << 1) & (m >> 1)) & all_mask) | ((m << S) & (m >> S))
+            hp = m & (m >> 1)
+            while hp:
+                lsb = hp & -hp
+                hp ^= lsb
+                sh_q |= (m & row_of[lsb.bit_length()]) & ~(lsb | (lsb << 1))
+            vp = m & (m >> S)
+            while vp:
+                lsb = vp & -vp
+                vp ^= lsb
+                sh_q |= (m & col_of[lsb.bit_length()]) & ~(lsb | (lsb << S))
 
-    # Build per-digit bitmasks (digits '1'..'9' are ASCII 49..57)
-    dmask = [0] * 10
-    for r in range(R):
-        base = r * S
-        for c in range(C):
-            i = base + c
-            dmask[buf[i] - 48] |= 1 << i
-
-    # Precompute neighbor, diagonal, and duplicate masks + initial static deductions
-    sh_init = 0
-    wh_init = 0
-    active_mask = 0
-
-    for d in range(1, 10):
-        m = dmask[d]
-        if not m:
-            continue
-        # Sandwich rule: A - X - A (horizontal and vertical)
-        wh_init |= ((m << 1) & (m >> 1)) & all_mask
-        wh_init |= (m << S) & (m >> S)
-
-        # Horizontal adjacent pairs A - A ... A
-        hp = m & (m >> 1)
-        while hp:
-            lsb = hp & -hp
-            hp ^= lsb
-            r = (lsb.bit_length() - 1) // S
-            sh_init |= (m & row_masks[r]) & ~(lsb | (lsb << 1))
-
-        # Vertical adjacent pairs A / A ... A
-        vp = m & (m >> S)
-        while vp:
-            lsb = vp & -vp
-            vp ^= lsb
-            c = (lsb.bit_length() - 1) % S
-            sh_init |= (m & col_masks[c]) & ~(lsb | (lsb << S))
-
-        # Cells with duplicates in row or column
-        act_d = 0
-        for r in range(R):
-            rm = m & row_masks[r]
-            if rm & (rm - 1):
-                act_d |= rm
-        for c in range(C):
-            cm = m & col_masks[c]
-            if cm & (cm - 1):
-                act_d |= cm
-        active_mask |= act_d
-        wh_init |= m ^ act_d
-
-    # Fast exit if no duplicates at all
-    if not active_mask:
+    if sh_q & wh_q:
         return buf
 
-    nbr = [0] * N_bits
-    diag = [0] * N_bits
-    dup = [0] * N_bits
-    Sp1 = S + 1
-    Sm1 = S - 1
+    raw_rev = b"\x00" + raw[::-1]
+    sh = 0
+    avail = all_mask
+    wh = 0
+    unk = all_mask ^ wh_q
+    cB = 0
+    rB = border_mask
+    int_sh = 0
+    comps = []
+    stack = []
 
-    for r in range(R):
-        rm = row_masks[r]
-        base = r * S
-        for c in range(C):
-            i = base + c
-            b = 1 << i
-            nbr[i] = ((b << 1) | (b >> 1) | (b << S) | (b >> S)) & all_mask
-            diag[i] = ((b << Sp1) | (b << Sm1) | (b >> Sm1) | (b >> Sp1)) & all_mask
-            if active_mask & b:
-                dup[i] = (dmask[buf[i] - 48] & (rm | col_masks[c])) ^ b
-
-    # Dual-wall propagation using Theorem 7 (incremental component-reach algebra)
-    def propagate(sh, wh, cB, rB, comps, sh_q, wh_q):
+    while True:
+        ok = True
         while sh_q or wh_q:
             while sh_q:
                 b = sh_q & -sh_q
                 sh_q ^= b
-                if b & wh:
-                    return None
-                if b & sh:
-                    continue
-                idx = b.bit_length() - 1
+                idx = b.bit_length()
                 nb = nbr[idx]
-                if nb & sh:
-                    return None
-
-                # Insert b into Dual Wall W(sh)
+                if nb & (sh | sh_q):
+                    ok = False
+                    break
                 dnb = diag[idx]
-                is_b = b & border_mask
-                nc = b
-                nr = dnb
                 forced_w = nb
-                merged_B = False
-
-                hB = dnb & cB
-                if is_b:
-                    if hB:
-                        return None
-                    forced_w |= rB & nr
-                    nc |= cB
-                    nr |= rB
-                    merged_B = True
-                elif hB:
-                    if hB & (hB - 1):
-                        return None
-                    forced_w |= rB & nr
-                    nc |= cB
-                    nr |= rB
-                    merged_B = True
-
-                if comps and (dnb & (sh ^ cB)):
+                if b & rB:
+                    forced_w |= rB & dnb
+                    nc = cB | b
+                    nr = rB | dnb
+                    if int_sh and (dnb & int_sh):
+                        new_comps = []
+                        for ck, rk in comps:
+                            if dnb & ck:
+                                forced_w |= nr & rk
+                                nc |= ck
+                                nr |= rk
+                                int_sh ^= ck
+                            else:
+                                new_comps.append((ck, rk))
+                        comps = new_comps
+                    cB = nc
+                    rB = nr
+                elif int_sh and (dnb & int_sh):
+                    nc = b
+                    nr = dnb
                     new_comps = []
                     for ck, rk in comps:
-                        hk = dnb & ck
-                        if hk:
-                            if hk & (hk - 1):
-                                return None
+                        if dnb & ck:
                             forced_w |= nr & rk
                             nc |= ck
                             nr |= rk
                         else:
                             new_comps.append((ck, rk))
-                    comps = tuple(new_comps)
-
-                if merged_B:
-                    cB = nc
-                    rB = nr
+                    new_comps.append((nc, nr))
+                    comps = new_comps
+                    int_sh |= b
                 else:
-                    comps = comps + ((nc, nr),)
+                    comps.append((b, dnb))
+                    int_sh |= b
 
                 sh |= b
-                nw = forced_w & ~(sh | wh)
+                avail ^= b
+                unk ^= b
+                nw = forced_w & unk
                 if nw:
                     if nw & sh_q:
-                        return None
+                        ok = False
+                        break
                     wh_q |= nw
+                    unk ^= nw
+            if not ok:
+                break
 
-            while wh_q:
-                b = wh_q & -wh_q
-                wh_q ^= b
-                if b & sh:
-                    return None
-                if b & wh:
-                    continue
-                wh |= b
-                ns = dup[b.bit_length() - 1] & ~sh
-                if ns:
-                    if ns & wh:
-                        return None
-                    sh_q |= ns
+            if wh_q:
+                wh |= wh_q
+                while wh_q:
+                    b = wh_q & -wh_q
+                    wh_q ^= b
+                    idx = b.bit_length()
+                    ns = ((dm[raw_rev[idx]] & rc_of[idx]) ^ b) & avail
+                    if ns:
+                        if ns & wh:
+                            ok = False
+                            break
+                        sh_q |= ns
+                if not ok:
+                    break
 
-        return (sh, wh, cB, rB, comps)
-
-    root = propagate(0, 0, 0, border_mask, (), sh_init, wh_init)
-    if root is None:
-        return buf
-
-    # Iterative DFS branching on active undecided cell with most remaining rivals (unshaded first)
-    stack = [root]
-    while stack:
-        sh, wh, cB, rB, comps = stack.pop()
-        avail = all_mask ^ sh
-        unk = avail & ~wh & active_mask
+        if not ok:
+            if not stack:
+                return buf
+            sh, avail, wh, unk, cB, rB, int_sh, comps, wh_q = stack.pop()
+            sh_q = 0
+            unk ^= wh_q
+            continue
 
         best_b = 0
-        best_score = -1
         t = unk
         while t:
             b = t & -t
             t ^= b
-            idx = b.bit_length() - 1
-            rivals = dup[idx] & avail
+            idx = b.bit_length()
+            rivals = ((dm[raw_rev[idx]] & rc_of[idx]) ^ b) & avail
             if not rivals:
+                wh |= b
+                unk ^= b
                 continue
-            sc = (rivals.bit_count() << 3) + (nbr[idx] & unk).bit_count()
-            if sc > best_score:
-                best_score = sc
+            if rivals & (rivals - 1):
+                best_b = b
+                break
+            if not best_b:
                 best_b = b
 
         if not best_b:
-            # Solved! All remaining undecided cells have no active rivals and avail is connected.
             while sh:
                 lsb = sh & -sh
-                buf[lsb.bit_length() - 1] = 35
+                buf[L - lsb.bit_length()] = 35
                 sh ^= lsb
             return buf
 
-        # Push shaded branch first (tried second), unshaded branch second (tried first)
-        res_sh = propagate(sh, wh, cB, rB, comps, best_b, 0)
-        if res_sh is not None:
-            stack.append(res_sh)
-        res_wh = propagate(sh, wh, cB, rB, comps, 0, best_b)
-        if res_wh is not None:
-            stack.append(res_wh)
-
-    return buf
+        stack.append((sh, avail, wh, unk, cB, rB, int_sh, comps.copy(), best_b))
+        sh_q = best_b
+        wh_q = 0
 
 
 def main():
@@ -259,8 +255,8 @@ def main():
             fname = name
             break
 
-    in_path = os.path.join(in_dir, fname)
-    fd = os.open(in_path, os.O_RDONLY)
+    obin = getattr(os, "O_BINARY", 0)
+    fd = os.open(os.path.join(in_dir, fname), os.O_RDONLY | obin)
     chunks = []
     while True:
         chunk = os.read(fd, 65536)
@@ -278,6 +274,7 @@ def main():
     n = len(data)
     pos = 0
     out_parts = []
+    solve = solve_board
     while pos < n:
         while pos < n and data[pos] == 10:
             pos += 1
@@ -288,12 +285,15 @@ def main():
         R = int(data[pos:sp])
         C = int(data[sp + 1 : nl])
         p0 = nl + 1
-        out_parts.append(solve_board(R, C, data, p0))
+        out_parts.append(solve(R, C, data, p0))
         pos = p0 + R * (C + 1)
 
     out_bytes = b"".join(out_parts)
-    out_path = os.path.join(out_dir, fname[:-3] + ".out")
-    fd = os.open(out_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+    fd = os.open(
+        os.path.join(out_dir, fname[:-3] + ".out"),
+        os.O_WRONLY | os.O_CREAT | os.O_TRUNC | obin,
+        0o644,
+    )
     view = memoryview(out_bytes)
     written = 0
     total = len(out_bytes)
